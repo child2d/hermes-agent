@@ -1,4 +1,7 @@
-"""plankton-enterprise dashboard backend — mounted at ``/api/plugins/plankton-enterprise/``.
+"""企业工具后端：依赖 FastAPI、引擎 home 与企业 CLI，提供查询及受控技能管理。
+
+查询不读取凭据，技能写操作交给引擎；CLI 按平台定位，输出统一使用 UTF-8。
+Mounted at ``/api/plugins/plankton-enterprise/``.
 
 Local read surfaces and the enterprise skill market:
 
@@ -277,7 +280,8 @@ def resolve_cli() -> Tuple[Optional[str], str]:
 
     home = _hermes_home()
     if home is not None:
-        candidate = home / "bin" / CLI_NAME
+        # 与 Windows 桌面播种的 .exe 一致，仅查企业目录，不回退到个人 PATH。
+        candidate = home / "bin" / (CLI_NAME + ".exe" if sys.platform == "win32" else CLI_NAME)
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate), "enterprise"
 
@@ -343,7 +347,7 @@ def list_tools() -> dict:
         stray = personal_cli_path()
         if stray:
             home = _hermes_home()
-            expected = (home / "bin" / CLI_NAME) if home is not None else None
+            expected = (home / "bin" / (CLI_NAME + ".exe" if sys.platform == "win32" else CLI_NAME)) if home is not None else None
             payload["note"] = (
                 f"PATH 上存在同名 CLI（个人副本）{stray}，已按企业口径忽略"
                 + (f"；企业副本应为 {expected}" if expected is not None else "")
@@ -355,6 +359,7 @@ def list_tools() -> dict:
             [cli_path, "tools", "list"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=TOOLS_LIST_TIMEOUT_S,
             check=False,
         )
@@ -541,6 +546,7 @@ def pack_read(req: PackReadRequest) -> dict:
             [cli_path, *argv],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=PACK_READ_TIMEOUT_S,
             check=False,
         )
@@ -1371,6 +1377,7 @@ def _exec_cli(cli_path: str, args: list, timeout_s: int) -> Tuple[int, str, str]
         [cli_path, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=timeout_s,
         check=False,
     )
