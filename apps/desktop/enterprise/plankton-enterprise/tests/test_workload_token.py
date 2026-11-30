@@ -1,14 +1,26 @@
 """Issue-side tests for the Baymax workload identity issuer.
 
-The contract under test is not "our own idea of a token" but the verifier in
-sectumsempra-bff ``src/modules/issue-delivery/workload-identity.ts``
-(``verifyWorkloadIdentity``). :func:`_mirror_verify` below re-states its
-predicates one-for-one, so a drift between the two sides shows up here as a red
-test instead of as a 403 from the sandbox.
+Three layers, on purpose with different authority:
 
-Everything is self-contained: a throwaway RSA keypair is generated per session,
-tokens are verified locally, and no sandbox value (issuer, audience, key) is
-referenced. The private key never leaves ``tmp_path``.
+* **Claim shape** — ``_decode`` + ``_mirror_verify``: local, always runs. This only
+  asserts the *shape* of the claim set (types, prefixes, value space, window
+  arithmetic) and is a Python restatement, so it proves nothing about what the
+  JavaScript verifier does and is not the authority on boundary values.
+* **Issuer behaviour** — ``test_issuer_refuses_*`` / ``test_rejects_*``: local,
+  always runs, and the durable guard for the UTF-16 code-unit and ECMAScript-trim
+  rules. These assert on our module, not on the server.
+* **Cross-repo contract** — ``test_real_verifier_*``: the authority on what the
+  server accepts. They compile and run the real ``verifyWorkloadIdentity`` from
+  sectumsempra-bff (``src/modules/issue-delivery/workload-identity.ts``), so they
+  need node, that checkout (``BAYMAX_BFF_REPO``, default
+  ``~/Repository/shaoke/codeup/sectumsempra-bff``) and its typescript install; if
+  any of the three is missing they skip with an explicit reason rather than fail
+  green.
+
+Local-only part: the RSA keypair is generated into a session ``tmp_path`` and no
+sandbox value (issuer, audience, key) appears in this file; the private key never
+leaves the temp directory. Not local: the contract tests reach into the BFF
+checkout and shell out to node.
 """
 
 from __future__ import annotations

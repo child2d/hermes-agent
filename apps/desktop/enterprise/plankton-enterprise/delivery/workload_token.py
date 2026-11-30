@@ -145,10 +145,14 @@ def utf16_length(value: str) -> int:
     The verifier is JavaScript (``bounded(v, 200)`` is ``v.length <= 200``), so an
     astral character such as an emoji costs **two** units. Python's ``len()`` counts
     code points and would wave through a 108-character subject the server sees as 208.
+
+    The UTF-16 encode doubles as the surrogate gate below: the issuer requires every
+    claim to be valid Unicode scalar text (see :func:`_require_text`), so an unpaired
+    surrogate is refused here instead of being counted.
     """
     try:
         encoded = value.encode("utf-16-le")
-    except UnicodeEncodeError as exc:  # unpaired surrogate: not a JS-representable claim
+    except UnicodeEncodeError as exc:  # issuer policy: claims are scalar text, not escapes
         raise WorkloadTokenInputError(
             "value contains an unpaired surrogate and cannot be emitted as a claim"
         ) from exc
@@ -166,7 +170,14 @@ def ecmascript_trim(value: str) -> str:
 
 
 def _require_text(name: str, value: Any) -> str:
-    """Every claim is JSON text; reject anything Python can hold but UTF-8 cannot."""
+    """Require valid Unicode scalar text — an issuer policy, not a protocol limit.
+
+    JSON escaping *can* carry a surrogate code point (``"\\ud800"``) and the verifier
+    would not object to it, so the rejection here is ours: a claim is also written to
+    audit rows, logs and databases, where a lone surrogate is not interchangeable with
+    real text. The issuer therefore refuses it at the edge instead of emitting a value
+    that only round-trips inside JSON.
+    """
     if not isinstance(value, str):
         raise WorkloadTokenInputError(f"{name} must be a string, got {type(value).__name__}")
     try:
