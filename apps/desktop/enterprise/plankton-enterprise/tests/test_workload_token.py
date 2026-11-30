@@ -14,8 +14,10 @@ referenced. The private key never leaves ``tmp_path``.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -51,20 +53,19 @@ def keypair(tmp_path_factory):
     """A throwaway RSA-2048 keypair written to a session tmp dir (never the repo)."""
     directory = tmp_path_factory.mktemp("workload-key")
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    key_path = directory / "workload.key.pem"
-    key_path.write_bytes(
-        key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
+    private_pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
     )
+    key_path = directory / "workload.key.pem"
+    key_path.write_bytes(private_pem)
     key_path.chmod(0o600)
     public_pem = key.public_key().public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    return {"path": str(key_path), "public_pem": public_pem}
+    return {"path": str(key_path), "public_pem": public_pem, "private_pem": private_pem}
 
 
 @pytest.fixture(autouse=True)
@@ -101,10 +102,44 @@ def _decode(token, keypair, *, verify_exp=True):
     )
 
 
+_JS_WHITESPACE = (
+    "\t\n\v\f\r "
+    "\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _js_len(value: str) -> int:
+    """ECMAScript ``String.prototype.length``: UTF-16 code units.
+
+    Spelled out here (rather than reusing the module's helper) so this assertion has
+    an independent source of truth for the arithmetic.
+    """
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _js_trim(value: str) -> str:
+    """ECMAScript ``String.prototype.trim()`` over the WhiteSpace + LineTerminator set."""
+    start, end = 0, len(value)
+    while start < end and value[start] in _JS_WHITESPACE:
+        start += 1
+    while end > start and value[end - 1] in _JS_WHITESPACE:
+        end -= 1
+    return value[start:end]
+
+
 def _mirror_verify(claims, now, issuer=ISSUER, audience=AUDIENCE):
-    """One-for-one mirror of ``verifyWorkloadIdentity()``'s claim predicates."""
+    """Claim-*shape* restatement of ``verifyWorkloadIdentity()``.
+
+    Scope, deliberately limited: this proves the claim set has the right types,
+    prefixes and value space. It is **not** the authority on boundary values — a
+    restatement written in one language cannot prove what the JS verifier does.
+    That is what ``test_real_verifier_*`` below is for: those tests run the actual
+    compiled ``workload-identity.ts``.
+    """
     numeric = lambda v: isinstance(v, str) and re.fullmatch(r"[1-9][0-9]*", v) is not None
-    bounded = lambda v, max_len: isinstance(v, str) and bool(v.strip()) and len(v) <= max_len
+    bounded = lambda v, max_len: isinstance(v, str) and bool(_js_trim(v)) and _js_len(v) <= max_len
     allowed = {"read", "evidence", "submit"}
 
     assert claims["actor_type"] == "agent"
@@ -133,14 +168,17 @@ def _mirror_verify(claims, now, issuer=ISSUER, audience=AUDIENCE):
 
 
 def test_minted_token_satisfies_verifier_contract(keypair):
-    issued_now = int(time.time())
-    token = _mint(keypair)
+    # One clock for both sides: minting at the wall clock and then judging `iat` against
+    # a *second* clock read makes the assertion flaky across a second boundary.
+    fixed_now = int(time.time())
+    token = _mint(keypair, now=fixed_now)
 
     header = jwt.get_unverified_header(token)
     assert header["alg"] == "RS256"
 
     claims = _decode(token, keypair)  # signature + iss + aud + exp all checked
-    _mirror_verify(claims, issued_now)
+    _mirror_verify(claims, fixed_now)
+    assert claims["iat"] == fixed_now
 
     assert claims["sub"] == SUBJECT
     assert claims["delegator_id"] == "7"  # string, not int: the verifier demands strings
@@ -365,6 +403,21 @@ def test_cli_prints_only_the_token(keypair):
     assert claims["exp"] - claims["iat"] == 90
 
 
+def test_cli_requires_explicit_operations(keypair):
+    """No silent default: omitting --operations must fail instead of minting ["read"]."""
+    result = _run_cli(
+        keypair,
+        "--issue-id", "42",
+        "--grant-id", "0f8fad5b-d9cb-469f-a165-70867728950e",
+        "--execution-ref", "cli-exec",
+        "--delegator-id", "7",
+        "--subject", SUBJECT,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""  # a missing scope must never produce a token
+    assert "--operations" in result.stderr
+
+
 def test_cli_reports_bad_input_on_stderr_with_nonzero_exit(keypair):
     result = _run_cli(
         keypair,
@@ -373,6 +426,7 @@ def test_cli_reports_bad_input_on_stderr_with_nonzero_exit(keypair):
         "--execution-ref", "cli-exec",
         "--delegator-id", "7",
         "--subject", SUBJECT,
+        "--operations", "read",
     )
     assert result.returncode == 2
     assert result.stdout == ""  # never a partial/echoed token
@@ -387,11 +441,223 @@ def test_cli_fails_closed_without_configuration(keypair):
         "--execution-ref", "cli-exec",
         "--delegator-id", "7",
         "--subject", SUBJECT,
+        "--operations", "read",
         extra_env={wt.ISSUER_ENV: ""},
     )
     assert result.returncode == 2
     assert result.stdout == ""
     assert wt.ISSUER_ENV in result.stderr
+
+
+# --------------------------------------------------------------------------- #
+# ECMAScript semantics. The verifier is JavaScript, so a bound of "≤200" means
+# 200 UTF-16 code units and "blank" means empty after String.prototype.trim().
+# Python ``len``/``str.strip`` are different functions: using them mints tokens
+# the server is guaranteed to reject.
+# --------------------------------------------------------------------------- #
+
+
+def test_utf16_length_counts_code_units_not_code_points():
+    assert wt.utf16_length("abc") == 3
+    assert wt.utf16_length("\u00e9") == 1  # é: one unit
+    assert wt.utf16_length("\U0001f600") == 2  # emoji: surrogate pair
+    trap = "plankton:" + "\U0001f600" * 100
+    assert wt.utf16_length(trap) == 209
+    assert len(trap) == 109  # what Python len() would have said: comfortably "inside" 200
+
+
+def test_ecmascript_trim_is_not_python_str_strip():
+    assert wt.ecmascript_trim("\ufeff\t\n \u3000") == ""
+    assert wt.ecmascript_trim("\u3000x\u3000") == "x"
+    # U+001C is whitespace to Python but not to ECMAScript: String.trim() keeps it.
+    assert wt.ecmascript_trim("\x1cx") == "\x1cx"
+    assert "\x1c".isspace()  # the two notions really do differ
+    assert "\ufeff".strip() == "\ufeff"  # and Python strip() does not remove a BOM
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"subject": "plankton:" + "\U0001f600" * 100},  # 209 UTF-16 units / 109 code points
+        {"subject": "plankton:\ufeff"},  # identity is a BOM: blank under String.trim()
+        {"subject": "plankton:\u3000"},  # ideographic space: blank under String.trim()
+        {"execution_ref": "\U0001f600" * 501},  # 1002 units / 501 code points
+        {"execution_ref": "\U0001f600" * 500 + "a"},  # 1001 units / 501 code points
+        {"execution_ref": "\ufeff"},  # blank under String.trim(), non-blank for str.strip()
+        {"subject": "plankton:a\U0001f600" + "\u00a0"},  # NBSP trailing: whitespace in JS
+    ],
+)
+def test_issuer_refuses_ecmascript_boundary_violations(keypair, overrides):
+    """Each of these would be signed today by a Python-semantics issuer and rejected by the server."""
+    with pytest.raises(wt.WorkloadTokenInputError):
+        _mint(keypair, **overrides)
+
+
+# --------------------------------------------------------------------------- #
+# Contract tests against the REAL verifier.
+#
+# The verifier under test is the compiled `workload-identity.ts` from the
+# sectumsempra-bff checkout (path from `BAYMAX_BFF_REPO`, default
+# ~/Repository/shaoke/codeup/sectumsempra-bff): compiled by that repo's own tsc
+# with that repo's own @nestjs/jwt 11 / jsonwebtoken 9 — i.e. the same code and
+# the same runtime the sandbox runs, not a restatement of its rules. It is a
+# cross-repo fixture: when node/that checkout/tsc are absent the tests skip
+# loudly, and the Python-level regressions above keep guarding the boundary.
+# --------------------------------------------------------------------------- #
+
+_RV_DRIVER = r"""
+const fs = require('fs');
+const path = require('path');
+require('reflect-metadata');
+const { verifyWorkloadIdentity } = require(path.join(__dirname, 'build', 'workload-identity.js'));
+const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const out = cases.map((c) => {
+  try {
+    return { name: c.name, ok: true, claims: verifyWorkloadIdentity(c.token, c.env, c.now) };
+  } catch (err) {
+    return { name: c.name, ok: false, message: err && err.message, code: err && err.name };
+  }
+});
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def _bff_repo() -> Path:
+    raw = os.environ.get("BAYMAX_BFF_REPO")
+    return Path(raw).expanduser() if raw else Path.home() / "Repository/shaoke/codeup/sectumsempra-bff"
+
+
+@pytest.fixture(scope="session")
+def real_verifier(tmp_path_factory):
+    """Compile the BFF verifier once and return ``run(cases) -> verdicts``."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed: cannot run the real sectumsempra-bff verifier")
+    assert node is not None  # narrowed for the closure below
+    repo = _bff_repo()
+    verifier_ts = repo / "src" / "modules" / "issue-delivery" / "workload-identity.ts"
+    if not verifier_ts.is_file():
+        pytest.skip(f"verifier source not found ({verifier_ts}); set BAYMAX_BFF_REPO to the BFF checkout")
+    tsc = repo / "node_modules" / ".bin" / "tsc"
+    if not tsc.is_file():
+        pytest.skip(f"typescript is not installed in {repo}/node_modules")
+
+    workdir = tmp_path_factory.mktemp("real-verifier")
+    build = workdir / "build"
+    compiled = subprocess.run(
+        [
+            str(tsc), str(verifier_ts),
+            "--outDir", str(build),
+            "--module", "commonjs",
+            "--target", "ES2021",
+            "--experimentalDecorators",
+            "--emitDecoratorMetadata",
+            "--esModuleInterop",
+            "--skipLibCheck",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(repo),
+        check=False,
+    )
+    assert compiled.returncode == 0, f"tsc failed:\n{compiled.stdout}\n{compiled.stderr}"
+    assert (build / "workload-identity.js").is_file(), "tsc emitted no workload-identity.js"
+    driver = workdir / "rv_driver.cjs"
+    driver.write_text(_RV_DRIVER, encoding="utf-8")
+
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(repo / "node_modules")
+    env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
+
+    def run(cases):
+        cases_file = workdir / "cases.json"
+        cases_file.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+        done = subprocess.run(
+            [node, str(driver), str(cases_file)],
+            capture_output=True, text=True, env=env, cwd=str(workdir), check=False,
+        )
+        assert done.returncode == 0, f"verifier driver failed:\n{done.stdout}\n{done.stderr}"
+        return json.loads(done.stdout)
+
+    return run
+
+
+def _verifier_env(keypair) -> dict:
+    return {
+        "BAYMAX_AGENT_PUBLIC_KEY": keypair["public_pem"].decode("ascii"),
+        "BAYMAX_AGENT_ISSUER": ISSUER,
+        "BAYMAX_AGENT_AUDIENCE": AUDIENCE,
+    }
+
+
+def _handcraft(keypair, now, **overrides):
+    """Sign a token directly, bypassing the module's validation (to probe the verifier)."""
+    claims = {
+        "actor_type": "agent",
+        "sub": SUBJECT,
+        "delegator_id": "7",
+        "issue_id": "42",
+        "grant_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+        "execution_ref": "handcrafted-1",
+        "operations": ["read"],
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "iat": now,
+        "exp": now + 60,
+        "jti": str(uuid.uuid4()),
+    }
+    claims.update(overrides)
+    return jwt.encode(claims, keypair["private_pem"], algorithm="RS256")
+
+
+def test_real_verifier_rejects_the_python_length_traps(real_verifier, keypair):
+    """The three shapes Challenger measured: Python-legal, ECMAScript-oversized.
+
+    Signed by hand here so the verdict is the verifier's alone — it does not depend
+    on our module refusing anything.
+    """
+    now = int(time.time())
+    traps = {
+        "subject 100 emoji": {"sub": "plankton:" + "\U0001f600" * 100},
+        "execution_ref 501 emoji": {"execution_ref": "\U0001f600" * 501},
+        "execution_ref BOM only": {"execution_ref": "\ufeff"},
+    }
+    cases = [
+        {"name": name, "token": _handcraft(keypair, now, **overrides), "env": _verifier_env(keypair), "now": now}
+        for name, overrides in traps.items()
+    ]
+    verdicts = {row["name"]: row for row in real_verifier(cases)}
+    for name in traps:
+        assert verdicts[name]["ok"] is False, f"{name}: real verifier unexpectedly accepted it"
+    # Why the trap was invisible to Python checks: len() says these are well inside bounds.
+    assert len(traps["subject 100 emoji"]["sub"]) <= 200
+    assert len(traps["execution_ref 501 emoji"]["execution_ref"]) <= 1000
+    assert traps["execution_ref BOM only"]["execution_ref"].strip() == "\ufeff"
+
+
+def test_real_verifier_accepts_module_tokens_at_the_ecmascript_boundary(real_verifier, keypair):
+    """The other direction: anything we mint must be accepted — no false mints."""
+    now = int(time.time())
+    legal = {
+        "subject 200 units exactly": {"subject": "plankton:" + "\U0001f600" * 95 + "a"},
+        "subject 199 units": {"subject": "plankton:" + "\U0001f600" * 95},
+        "execution_ref 1000 units exactly": {"execution_ref": "\U0001f600" * 500},
+        "execution_ref single emoji": {"execution_ref": "\U0001f642"},
+        "execution_ref U+001C (Python whitespace, JS not)": {"execution_ref": "\x1c"},
+        "subject with CJK": {"subject": "plankton:\u5f00\u53d1\u8005"},
+    }
+    cases = []
+    for name, overrides in legal.items():
+        token = _mint(keypair, now=now, **overrides)
+        cases.append({"name": name, "token": token, "env": _verifier_env(keypair), "now": now})
+
+    verdicts = {row["name"]: row for row in real_verifier(cases)}
+    failures = {name: verdicts[name].get("message") for name in legal if not verdicts[name]["ok"]}
+    assert not failures, f"real verifier rejected tokens this issuer minted: {failures}"
+
+    # The boundary values really are at the boundary (not accidentally tiny).
+    assert wt.utf16_length(legal["subject 200 units exactly"]["subject"]) == 200
+    assert wt.utf16_length(legal["execution_ref 1000 units exactly"]["execution_ref"]) == 1000
 
 
 # --------------------------------------------------------------------------- #

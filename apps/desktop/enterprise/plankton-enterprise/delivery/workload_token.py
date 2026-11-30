@@ -7,18 +7,33 @@ identity** — "this grant lets this agent subject do exactly these things on
 exactly this issue, right now". That side is already deployed on the sandbox;
 this module is the missing issuer.
 
-The claims emitted here are a verbatim mirror of the verifier's predicates
-(``verifyWorkloadIdentity``), so a token that survives :func:`mint_workload_token`
-also survives the server:
+The claims emitted here follow the verifier's predicates
+(``verifyWorkloadIdentity``) — including the parts that are **JavaScript**, not
+Python, semantics:
 
   * ``actor_type == "agent"``
-  * ``sub`` starts with ``plankton:`` and is ≤200 chars
+  * ``sub`` starts with ``plankton:`` and is ≤200 **UTF-16 code units**
   * ``delegator_id`` / ``issue_id`` are pure decimal strings ``^[1-9][0-9]*$``
   * ``grant_id`` is a lowercase hex UUID (8-4-4-4-12)
-  * ``execution_ref`` ≤1000 chars, ``jti`` ≤200 chars
+  * ``execution_ref`` ≤1000 UTF-16 code units, ``jti`` ≤200
   * ``iat`` / ``exp`` are integers, ``iat <= now < exp``, ``exp - iat <= 300``
   * ``operations`` is a non-empty subset of ``{read, evidence, submit}``
   * ``alg`` RS256, ``iss`` / ``aud`` byte-identical to the trust profile
+
+Why UTF-16 and not ``len()``/``str.strip()``: the server runs ``bounded(v, max)``
+as ``typeof v === 'string' && !!v.trim() && v.length <= max``. An emoji costs two
+code units there and one here, and U+FEFF is whitespace there but not here, so a
+Python-shaped check signs tokens the server is guaranteed to refuse. Length goes
+through :func:`utf16_length`, "is it blank?" through :func:`ecmascript_trim`.
+Whether that alignment actually holds is answered by
+``tests/test_workload_token.py::test_real_verifier_*``, which runs the compiled
+BFF verifier — not by this docstring.
+
+Clock: the verifier decides ``iat <= now < exp`` with **its own** clock. This
+module stamps ``iat = int(now)`` from the local clock and cannot see the remote
+one, so passing local checks never guarantees the remote accepts the token: the
+issuing host must be time-synchronised. Deliberately not papered over with
+longer TTLs or backdated ``iat``.
 
 Design boundary: this module **only** mints. It never reads the sandbox
 configuration, never ships a key, never talks to the network, and never logs.
@@ -53,12 +68,15 @@ from typing import Any
 
 __all__ = [
     "ALLOWED_OPERATIONS",
+    "ECMASCRIPT_WHITESPACE",
     "MAX_TTL_SECONDS",
     "PLANKTON_SUBJECT_PREFIX",
     "WorkloadTokenConfigError",
     "WorkloadTokenError",
     "WorkloadTokenInputError",
+    "ecmascript_trim",
     "mint_workload_token",
+    "utf16_length",
 ]
 
 #: Fixed by the verifier: the plankton trust profile only accepts this prefix
@@ -74,6 +92,18 @@ MAX_TTL_SECONDS = 300
 _MAX_SUBJECT_LEN = 200
 _MAX_EXECUTION_REF_LEN = 1000
 _MAX_JTI_LEN = 200
+
+#: ECMAScript's WhiteSpace + LineTerminator set (ECMA-262 §11.2/§11.3) — exactly what
+#: ``String.prototype.trim()`` strips. Python's ``str.strip()`` differs in both
+#: directions (it strips U+001C..U+001F, which JS keeps; it keeps U+FEFF, which JS
+#: strips), so the verifier's "is this blank?" question has to be answered with this
+#: set or the issuer signs tokens the server rejects.
+ECMASCRIPT_WHITESPACE = frozenset(
+    "\t\n\v\f\r "
+    "\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 _NUMERIC = re.compile(r"^[1-9][0-9]*$")
 _GRANT_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -109,6 +139,45 @@ def _resolve(explicit: str | None, env_name: str) -> str:
     return str(value)
 
 
+def utf16_length(value: str) -> int:
+    """Length the way JavaScript counts it: UTF-16 code units.
+
+    The verifier is JavaScript (``bounded(v, 200)`` is ``v.length <= 200``), so an
+    astral character such as an emoji costs **two** units. Python's ``len()`` counts
+    code points and would wave through a 108-character subject the server sees as 208.
+    """
+    try:
+        encoded = value.encode("utf-16-le")
+    except UnicodeEncodeError as exc:  # unpaired surrogate: not a JS-representable claim
+        raise WorkloadTokenInputError(
+            "value contains an unpaired surrogate and cannot be emitted as a claim"
+        ) from exc
+    return len(encoded) // 2
+
+
+def ecmascript_trim(value: str) -> str:
+    """``String.prototype.trim()``: strip the ECMAScript WhiteSpace + LineTerminator set."""
+    start, end = 0, len(value)
+    while start < end and value[start] in ECMASCRIPT_WHITESPACE:
+        start += 1
+    while end > start and value[end - 1] in ECMASCRIPT_WHITESPACE:
+        end -= 1
+    return value[start:end]
+
+
+def _require_text(name: str, value: Any) -> str:
+    """Every claim is JSON text; reject anything Python can hold but UTF-8 cannot."""
+    if not isinstance(value, str):
+        raise WorkloadTokenInputError(f"{name} must be a string, got {type(value).__name__}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise WorkloadTokenInputError(
+            f"{name} contains an unpaired surrogate and cannot be emitted as a claim"
+        ) from exc
+    return value
+
+
 def _normalize_numeric(name: str, value: Any) -> str:
     """Accept a positive int or a canonical decimal string; emit the string claim."""
     if isinstance(value, bool):
@@ -127,16 +196,20 @@ def _normalize_numeric(name: str, value: Any) -> str:
 
 
 def _normalize_subject(subject: str) -> str:
-    if not isinstance(subject, str):
-        raise WorkloadTokenInputError("subject must be a string")
+    _require_text("subject", subject)
     if not subject.startswith(PLANKTON_SUBJECT_PREFIX):
         raise WorkloadTokenInputError(f"subject must start with {PLANKTON_SUBJECT_PREFIX!r}, got {subject!r}")
-    if len(subject) > _MAX_SUBJECT_LEN:
-        raise WorkloadTokenInputError(f"subject must be at most {_MAX_SUBJECT_LEN} chars, got {len(subject)}")
+    length = utf16_length(subject)
+    if length > _MAX_SUBJECT_LEN:
+        raise WorkloadTokenInputError(
+            f"subject must be at most {_MAX_SUBJECT_LEN} UTF-16 code units (what JS counts), got {length}"
+        )
     identity = subject[len(PLANKTON_SUBJECT_PREFIX) :]
-    if not identity.strip():
-        raise WorkloadTokenInputError(f"subject must name an identity after {PLANKTON_SUBJECT_PREFIX!r}")
-    if any(ch.isspace() for ch in subject):
+    if not ecmascript_trim(identity):
+        raise WorkloadTokenInputError(
+            f"subject must name an identity after {PLANKTON_SUBJECT_PREFIX!r} (not just blank)"
+        )
+    if any(ch in ECMASCRIPT_WHITESPACE or ch.isspace() for ch in subject):
         # A subject is an identifier joined into audit rows; whitespace there is a
         # spoofing surface (two identities rendering the same in a report).
         raise WorkloadTokenInputError(f"subject must not contain whitespace, got {subject!r}")
@@ -185,13 +258,16 @@ def _normalize_grant_id(grant_id: str | uuid.UUID) -> str:
 
 
 def _normalize_execution_ref(execution_ref: str) -> str:
-    if not isinstance(execution_ref, str):
-        raise WorkloadTokenInputError("execution_ref must be a string")
-    if not execution_ref.strip():
-        raise WorkloadTokenInputError("execution_ref must not be blank")
-    if len(execution_ref) > _MAX_EXECUTION_REF_LEN:
+    _require_text("execution_ref", execution_ref)
+    if not ecmascript_trim(execution_ref):
         raise WorkloadTokenInputError(
-            f"execution_ref must be at most {_MAX_EXECUTION_REF_LEN} chars, got {len(execution_ref)}"
+            "execution_ref must not be blank (blank as JavaScript's String.trim() defines it)"
+        )
+    length = utf16_length(execution_ref)
+    if length > _MAX_EXECUTION_REF_LEN:
+        raise WorkloadTokenInputError(
+            f"execution_ref must be at most {_MAX_EXECUTION_REF_LEN} UTF-16 code units "
+            f"(what JS counts), got {length}"
         )
     return execution_ref
 
@@ -272,14 +348,21 @@ def mint_workload_token(
     defaulted: a missing key path, issuer or audience raises
     :class:`WorkloadTokenConfigError`.
 
-    The returned JWT carries ``actor_type=agent`` and the exact claim set the
-    Baymax ``verifyWorkloadIdentity()`` checks. ``jti`` is a fresh uuid4, so two
-    mints never collide; ``iat = int(now)`` and ``exp = iat + ttl_seconds``.
+    The returned JWT carries ``actor_type=agent`` and the claim set Baymax's
+    ``verifyWorkloadIdentity()`` expects, with length/blank questions answered in
+    ECMAScript terms (UTF-16 code units, ``String.trim()``). ``jti`` is a fresh
+    uuid4, so two mints never collide; ``iat = int(now)`` and
+    ``exp = iat + ttl_seconds``.
 
-    Raises :class:`WorkloadTokenInputError` (a ``ValueError``) for any claim the
-    verifier would reject, and :class:`WorkloadTokenConfigError` for missing or
-    unusable configuration. Fail-closed by construction: there is no path where
-    a bad claim is silently coerced into a valid one.
+    Raises :class:`WorkloadTokenInputError` (a ``ValueError``) for any claim this
+    module knows the verifier would reject, and :class:`WorkloadTokenConfigError`
+    for missing or unusable configuration. Fail-closed by construction: there is
+    no path where a bad claim is silently coerced into a valid one.
+
+    Not a remote guarantee: the verifier compares ``iat``/``exp`` against its own
+    clock, so a host whose clock is ahead of the server still mints tokens the
+    server refuses. Keep the issuing host time-synchronised; do not lengthen the
+    TTL or backdate ``iat`` to hide skew.
     """
     resolved_key_path = _resolve(key_path, KEY_PATH_ENV)
     resolved_issuer = _resolve(issuer, ISSUER_ENV)
@@ -321,7 +404,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--execution-ref", required=True, help="execution reference for this run")
     parser.add_argument("--delegator-id", required=True, help="delegating user id (positive integer)")
     parser.add_argument("--subject", required=True, help="agent subject, e.g. plankton:hermes:developer")
-    parser.add_argument("--operations", default="read", help="comma-separated subset of read,evidence,submit")
+    parser.add_argument(
+        "--operations",
+        required=True,
+        help="comma-separated subset of read,evidence,submit (required: a scope is never assumed)",
+    )
     parser.add_argument("--ttl", type=int, default=120, dest="ttl_seconds", help="lifetime in seconds (1-300)")
     return parser
 
