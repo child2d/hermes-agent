@@ -7,7 +7,7 @@
  */
 
 import * as sdk from '@hermes/plugin-sdk'
-import { profileColor } from '@hermes/plugin-sdk'
+import { characterAvatarSources, profileColor } from '@hermes/plugin-sdk'
 
 import type { AvatarAppearance, AvatarShape, BotMeta, FaceMood } from './types'
 
@@ -189,6 +189,11 @@ export function blobShapeString(seedPart: string, kind: string) {
   return seedPart ? `blobatar:${seedPart}` : 'blobatar'
 }
 
+/** *text* as an HTML attribute value: no quote or angle bracket in it ends the attribute or the tag. */
+function attributeText(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
 /** Static SVG markup for a blob face, tagged data-bot-face so the roster's
  *  PNG backfill (pushLocalAvatars → rasterizeSvgToPng) still finds it. */
 function blobMarkup(shape: null | string | undefined, name: string, size: number) {
@@ -209,7 +214,8 @@ function blobMarkup(shape: null | string | undefined, name: string, size: number
   }
 
   try {
-    return blobatarSvg(seed, opts).replace('<svg ', '<svg data-bot-face=' + JSON.stringify(name) + ' ')
+    // The name goes in as escaped text, through a replacer so `$&`-style patterns in it stay literal.
+    return blobatarSvg(seed, opts).replace('<svg ', () => `<svg data-bot-face="${attributeText(name)}" `)
   } catch {
     return null
   }
@@ -994,24 +1000,22 @@ interface BotFaceProps {
  * the clock can move them (a baked PNG cannot).
  */
 export function BotFace({ shape, color, image, size = 36, name = 'agent', mood = 'idle' }: BotFaceProps) {
-  startFaceClock()
-
-  if (image) {
+  if (shape === 'character' || image) {
     return (
       <img
         alt=""
         aria-hidden
-        src={image}
-        style={{
-          width: size,
-          height: size,
-          borderRadius: '22%',
-          objectFit: 'cover',
-          display: 'block'
-        }}
+        // Same hook the SVG faces expose: rosters and the cross-gateway create
+        // dialog address a bot by its face, and a portrait is still a face.
+        data-bot-face={name}
+        data-hb-mood={mood}
+        {...characterAvatarSources(name, image, size)}
+        style={{ width: size, height: size, objectFit: 'contain', display: 'block' }}
       />
     )
   }
+
+  startFaceClock()
 
   // Blobatar shapes: the library draws the whole face (body + eyes + its own
   // name-derived palette). Inline SVG via innerHTML so the roster PNG
@@ -1132,25 +1136,8 @@ export function avatarColor(color: null | string | undefined, name: string): str
 }
 
 export function botAppearance(name: string, meta: BotMeta | null | undefined): AvatarAppearance {
-  // The primary profile is literally named "default"; the SDK's profileColor
-  // can hand it a near-black that renders as an ugly black square, and any
-  // auto-seeded color in local bot-meta would otherwise stick. Give the
-  // primary a nice fixed generic look (a friendly violet squircle). A user's
-  // EXPLICIT customization still wins: an uploaded/generated/pet image, or a
-  // shape/color they set via the editor (tracked by meta.custom === true).
-  const isPrimary = (name || '').trim().toLowerCase() === 'default'
-  const userCustomized = Boolean(meta?.custom)
-
-  if (isPrimary && !userCustomized) {
-    return {
-      shape: 'squircle',
-      color: PRIMARY_AVATAR_COLOR,
-      image: meta?.image || null
-    }
-  }
-
   return {
-    shape: meta?.shape || defaultShapeFor(name),
+    shape: 'character',
     color: meta?.color || profileColor(name),
     image: meta?.image || null
   }

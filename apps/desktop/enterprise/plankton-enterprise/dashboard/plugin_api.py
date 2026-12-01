@@ -1,7 +1,11 @@
-"""plankton-enterprise dashboard backend — mounted at ``/api/plugins/plankton-enterprise/``.
+"""企业工具后端：依赖 FastAPI、引擎 home 与企业 CLI，提供查询及受控技能管理。
 
-Two surfaces ship in this batch:
+查询不读取凭据，技能写操作交给引擎；CLI 按平台定位，输出统一使用 UTF-8。
+Mounted at ``/api/plugins/plankton-enterprise/``.
 
+Local read surfaces and the enterprise skill market:
+
+  * ``GET /clis`` — local aliyun-cli / lark-cli installation and version status.
   * ``GET /tools``  — the local ``shaoke-cli`` tool catalog (read-only listing).
   * ``GET/POST /skills*`` — the enterprise skill market: the approved-skill
     catalog (via ``shaoke-cli skillhub``), install / uninstall / enable /
@@ -276,7 +280,8 @@ def resolve_cli() -> Tuple[Optional[str], str]:
 
     home = _hermes_home()
     if home is not None:
-        candidate = home / "bin" / CLI_NAME
+        # 与 Windows 桌面播种的 .exe 一致，仅查企业目录，不回退到个人 PATH。
+        candidate = home / "bin" / (CLI_NAME + ".exe" if sys.platform == "win32" else CLI_NAME)
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate), "enterprise"
 
@@ -312,6 +317,21 @@ def _failure(kind: str, message: str, cli_path: Optional[str], cli_source: str, 
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+@router.get("/clis")
+def list_clis() -> dict:
+    """Read local CLI installation status without inspecting account state."""
+    name = "_plankton_enterprise_clis"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("enterprise_clis.py"))
+        if spec is None or spec.loader is None:
+            raise RuntimeError("enterprise CLI status module unavailable")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return module.list_clis()
+
+
 @router.get("/tools")
 def list_tools() -> dict:
     """Return the local tool catalog. Listing only — nothing is executed or toggled."""
@@ -327,7 +347,7 @@ def list_tools() -> dict:
         stray = personal_cli_path()
         if stray:
             home = _hermes_home()
-            expected = (home / "bin" / CLI_NAME) if home is not None else None
+            expected = (home / "bin" / (CLI_NAME + ".exe" if sys.platform == "win32" else CLI_NAME)) if home is not None else None
             payload["note"] = (
                 f"PATH 上存在同名 CLI（个人副本）{stray}，已按企业口径忽略"
                 + (f"；企业副本应为 {expected}" if expected is not None else "")
@@ -339,6 +359,7 @@ def list_tools() -> dict:
             [cli_path, "tools", "list"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=TOOLS_LIST_TIMEOUT_S,
             check=False,
         )
@@ -525,6 +546,7 @@ def pack_read(req: PackReadRequest) -> dict:
             [cli_path, *argv],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=PACK_READ_TIMEOUT_S,
             check=False,
         )
@@ -1355,6 +1377,7 @@ def _exec_cli(cli_path: str, args: list, timeout_s: int) -> Tuple[int, str, str]
         [cli_path, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=timeout_s,
         check=False,
     )

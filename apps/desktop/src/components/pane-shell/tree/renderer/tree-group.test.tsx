@@ -58,6 +58,8 @@ afterEach(() => {
   container = null
   disposePane = null
   globalThis.document.querySelectorAll('[data-titlebar-cluster]').forEach(element => element.remove())
+  delete globalThis.document.documentElement.dataset.hermesDesktopHost
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -175,6 +177,27 @@ describe('TreeGroup', () => {
 
       expect(fixed.length).toBeGreaterThan(0)
     })
+
+    it('carries the chrome reservation on the band, which the portal moves out of the zone', () => {
+      mountCrowdedStrip(800)
+      const zone = container!.querySelector<HTMLElement>('[data-tree-group]')!
+      const band = container!.querySelector<HTMLElement>('[data-panel-header]')!
+
+      const spacers = [...band.querySelectorAll<HTMLElement>('div')].filter(spacer =>
+        spacer.style.width.includes('--panel-titlebar-')
+      )
+
+      expect(spacers.length).toBe(2)
+      // A top-edge band is PORTALED into the window's own top row, so the
+      // reservation has to travel WITH the band: declared on the zone element
+      // it never reaches these spacers, they fall back to `100%` — wider than
+      // the slot — and shove the band's drag surfaces (the flexible title band
+      // and the drag handle) out of it, which is a top bar with no window drag
+      // anywhere on it.
+      expect(band.style.getPropertyValue('--panel-titlebar-left')).toBe('112px')
+      expect(band.style.getPropertyValue('--panel-titlebar-right')).toBe('124px')
+      expect(zone.style.getPropertyValue('--panel-titlebar-left')).toBe('')
+    })
   })
 
   it('hides a keep-alive pane through hide/restore while a plain pane still parks', () => {
@@ -253,6 +276,29 @@ describe('TreeGroup', () => {
     expect(strip.style).toHaveProperty('WebkitAppRegion', 'no-drag')
     act(() => $treeDragging.set(null))
     expect(strip.style).toHaveProperty('WebkitAppRegion', '')
+  })
+
+  // A pane's live tab label is a React element (the terminal's
+  // locale-following title), so the zone menu's accessible name must come
+  // from the string form, never the element ("Zone options for [object
+  // Object]").
+  it.each([
+    ['its string label', { tabTitleText: () => 'Terminal' }, 'Terminal'],
+    ['its registered title without one', {}, 'Shell']
+  ])('names the body zone menu from %s when the tab label is an element', (_case, chrome, expected) => {
+    disposePane = registry.register({
+      area: 'panes',
+      data: { placement: 'main', tabTitle: () => <span>Live label</span>, ...chrome },
+      id: 'terminal',
+      title: 'Shell',
+      render: () => <div>Terminal</div>
+    })
+    vi.stubGlobal('CSS', { escape: (value: string) => value })
+    stubResizeObserver()
+    render(<TreeGroup leftEdge node={terminalGroup(false)} rightEdge topEdge />)
+
+    const body = container!.querySelector<HTMLElement>('[data-zone-body="terminal-zone"]')!
+    expect(body.getAttribute('aria-label')).toBe(`Zone options for ${expected}`)
   })
 
   // The invariant behind the shared eligibility predicate
@@ -361,5 +407,47 @@ describe('TreeGroup', () => {
     expect(screen.getByRole('menuitem', { name: /new (chat|session)/i })).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: /settings/i })).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: /update/i })).toBeTruthy()
+  })
+
+  // iOS Safari sends no contextmenu for a touch hold on text; Radix opens the
+  // body menu from its own pointer timer, over the native selection callout.
+  it('leaves a browser touch hold on message text to the browser, but not on pane chrome', () => {
+    vi.useFakeTimers()
+    disposePane = registry.register({
+      area: 'panes',
+      data: { height: '12rem' },
+      id: 'terminal',
+      render: () => (
+        <div>
+          <span>Pane chrome</span>
+          <div data-slot="aui_assistant-message-content">
+            <p>Reply text</p>
+          </div>
+        </div>
+      ),
+      title: 'Terminal'
+    })
+    vi.stubGlobal('CSS', { escape: (value: string) => value })
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn().mockReturnValue({ addEventListener: vi.fn(), matches: true, removeEventListener: vi.fn() })
+    )
+    stubMenuDomApis()
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
+
+    render(<TreeGroup node={terminalGroup(false)} parentAxis="column" />)
+
+    const hold = (target: Element) =>
+      act(() => {
+        fireEvent.pointerDown(target, { button: 0, pointerType: 'touch' })
+        vi.advanceTimersByTime(800)
+        fireEvent.pointerUp(target, { button: 0, pointerType: 'touch' })
+      })
+
+    hold(screen.getByText('Reply text'))
+    expect(screen.queryByRole('menu')).toBeNull()
+
+    hold(screen.getByText('Pane chrome'))
+    expect(screen.getAllByRole('menuitem', { name: /close/i }).length).toBeGreaterThan(0)
   })
 })

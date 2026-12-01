@@ -13,10 +13,8 @@ import { NO_PROJECT_ID, sessionBucketId } from '@/app/chat/sidebar/projects/work
 import { PALETTE_AREA, type PaletteContribution, paletteToggle } from '@/app/command-palette/contrib'
 import { AppTopBar } from '@/app/shell/app-top-bar'
 import { type StatusbarItem } from '@/app/shell/statusbar-controls'
-import { AskDirective } from '@/components/assistant-ui/ask-directive'
 import { InlinePreviewDirective } from '@/components/assistant-ui/inline-preview-directive'
 import { IdleMount } from '@/components/idle-mount'
-import { OnboardingChatDirective } from '@/components/onboarding-chat/directive'
 import { $layoutEditMode, toggleLayoutEditMode } from '@/components/pane-shell/edit-mode'
 import { allPaneIds } from '@/components/pane-shell/tree/model'
 import { LayoutTreeRoot } from '@/components/pane-shell/tree/renderer'
@@ -62,7 +60,6 @@ import {
   Zap
 } from '@/lib/icons'
 import { type KeybindContribution, KEYBINDS_AREA } from '@/lib/keybinds/actions'
-import { isOnboardingEnabled } from '@/lib/onboarding-enabled'
 import { TRANSCRIPT_DIRECTIVE_AREA, type TranscriptDirectiveContribution } from '@/lib/transcript-directives'
 import { setYoloEnabled } from '@/lib/yolo-session'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
@@ -120,6 +117,7 @@ import {
   startTileBackendIdentityGuard,
   startUnrestoredTileTitleBackfill,
   watchSessionTiles,
+  workspaceTabActions,
   WorkspaceTabMenu
 } from '../chat/session-tile'
 import { AppContextMenu } from '../context-menu/app-context-menu'
@@ -127,10 +125,13 @@ import { HudShell } from '../hud/hud-shell'
 import { $terminalTakeover, setTerminalTakeover } from '../right-sidebar/store'
 import { terminalPaletteToggle } from '../right-sidebar/terminal/reveal-focus'
 import { $workspaceIsPage, WORKSPACE_PAGE_HEADER_AREA } from '../routes'
+import { Butterbar } from '../shell/butterbar'
+import { TermsButterbar } from '../shell/terms-butterbar'
 
 import { BASIC_TREE, DEFAULT_TREE, registerLayoutPresets } from './layout-presets'
 import { bindLayoutSides } from './layout-sides'
 import { FilesPane, LogsPane, ReviewPaneContent } from './panes'
+import { PluginPreviewConsentDialog } from './plugin-preview-consent-dialog'
 import { ContribWiring, WiredPane } from './wiring'
 import { WorkspacePageHeaderHostContext } from './workspace-page-header'
 
@@ -248,6 +249,7 @@ registry.registerMany([
       placement: 'main',
       minWidth: '22vw',
       tabDrag: workspaceTabDrag,
+      tabActions: workspaceTabActions,
       tabWrap: wrapWorkspaceTab,
       uncloseable: true
     },
@@ -372,28 +374,6 @@ registry.registerMany([
       render: ({ attrs, streaming }) => <InlinePreviewDirective attrs={attrs} streaming={streaming} />
     } satisfies TranscriptDirectiveContribution
   },
-  ...(isOnboardingEnabled()
-    ? [
-        {
-          id: 'transcript.onboarding',
-          area: TRANSCRIPT_DIRECTIVE_AREA,
-          data: {
-            name: 'onboarding',
-            render: ({ attrs, streaming }) => <OnboardingChatDirective attrs={attrs} streaming={streaming} />
-          } satisfies TranscriptDirectiveContribution
-        },
-        // ::ask is the guided chat's question card, registered only with the
-        // onboarding flag. B4 decides its wider use.
-        {
-          id: 'transcript.ask',
-          area: TRANSCRIPT_DIRECTIVE_AREA,
-          data: {
-            name: 'ask',
-            render: ({ attrs, streaming }) => <AskDirective attrs={attrs} streaming={streaming} />
-          } satisfies TranscriptDirectiveContribution
-        }
-      ]
-    : []),
   {
     id: 'layout.reset',
     area: PALETTE_AREA,
@@ -597,6 +577,7 @@ const syncWorkspaceTitle = () => {
       placement: 'main',
       minWidth: '22vw',
       tabDrag: workspaceTabDrag,
+      tabActions: workspaceTabActions,
       tabWrap: wrapWorkspaceTab,
       uncloseable: true
     },
@@ -862,6 +843,7 @@ export function ContribController() {
       <ContribWiring>
         <AppContextMenu />
         <HudShell />
+        <PluginPreviewConsentDialog />
       </ContribWiring>
     )
   }
@@ -870,26 +852,32 @@ export function ContribController() {
     return (
       <ContribWiring>
         <BrowserPopoutShell />
+        <PluginPreviewConsentDialog />
       </ContribWiring>
     )
   }
 
   return (
     <SidebarProvider
-      className="h-screen min-h-0 flex-col bg-background"
+      className="h-full min-h-0 flex-col bg-background"
       onOpenChange={setSidebarOpen}
       open={sidebarOpen}
       style={{ '--sidebar-width': '100%' } as CSSProperties}
     >
       <ContribWiring>
         <AppContextMenu />
+        {/* App-owned answer to a plugin's ctx.preview.executeJavaScript. Plugins
+            run in every window kind, so each shell mounts it. */}
+        <PluginPreviewConsentDialog />
         <div
-          className="flex h-screen min-h-0 w-screen flex-col bg-(--ui-region-chrome) text-(--ui-text-primary)"
+          className="flex h-screen min-h-0 w-screen flex-col gap-(--island-gap) bg-(--island-sea) p-(--island-gap) text-(--ui-text-primary)"
           // Window-glass hook: this div and the sidebar-wrapper above it are
           // the app shell's two full-window opaque painters; the
           // [data-hermes-glass] rules in styles.css clear them so the tint
           // painted by <body> is the only thing between the page and the
-          // vibrancy material.
+          // vibrancy material. With islands the cleared painter is the SEA, so
+          // under glass the gaps between the four surfaces show the window
+          // material — the intended look, not a leak.
           data-contrib-shell=""
           style={{ '--titlebar-height': '0px' } as CSSProperties}
         >
@@ -897,28 +885,39 @@ export function ContribController() {
               the rail as well as above the panes. Zones hand their bands to it
               (app-top-bar.tsx) instead of drawing the row themselves.
               L2: everything under it splits rail | A zone; A zone holds the pane
-              tree and the statusbar. */}
+              tree and the statusbar. Each of the four is an island (its own
+              radius + cast) and the sea is what shows in the gaps. */}
           <AppTopBar>
-            <div className="flex min-h-0 min-w-0 flex-1">
+            <div className="flex min-h-0 min-w-0 flex-1 gap-(--island-gap)">
               <AppRail />
-              {/* The surface the content card's corner shows THROUGH: the card
-                  clips its own children (the zones' chrome background included),
-                  so the notch between its square corner and its rounded one has
-                  to be backed one level up — otherwise glass mode's cleared shell
-                  painters leave the window material showing there, and the corner
-                  reads as a stray light wedge instead of chrome. Same rung as the
-                  band and the rail, for the same reason. */}
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-(--ui-region-chrome)">
+              {/* The column paints NOTHING: the content card's rounded corners
+                  are backed by the window's sea one level up, the same way the
+                  gaps between the islands are. Painting it would close the
+                  corners with a second full-height surface. */}
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-(--island-gap)">
                 <LayoutTreeRoot titlebar />
 
                 {/* "Close running tab?" — the busy/input-blocked tile close gate. */}
                 <SessionTileCloseConfirm />
 
+                {/* Notices registered through `registerButterbar` / `useButterbar`;
+                  renders nothing while none are registered. */}
+                <Butterbar />
+                <TermsButterbar />
                 {/* The REAL statusbar (model pill, command center, agents, …) with
                   statusBar.left/right contributions merged in. Unmounted — not
                   just hidden — while toggled off, so its 15s status poll and the
-                  per-turn readouts stop with it. */}
-                {statusbarVisible && <WiredPane part="statusbar" />}
+                  per-turn readouts stop with it.
+
+                  Its island wraps the contribution; the component keeps painting
+                  `--ui-sidebar-surface-background`, which this wrapper rebinds to
+                  the island surface so the bar is ONE tone instead of a gray
+                  strip inside a rounded white box. */}
+                {statusbarVisible && (
+                  <div className="shrink-0 overflow-hidden rounded-(--island-radius) bg-(--island-chrome) [--ui-sidebar-surface-background:var(--island-chrome)] [box-shadow:var(--island-cast-quiet)]">
+                    <WiredPane part="statusbar" />
+                  </div>
+                )}
               </div>
             </div>
           </AppTopBar>

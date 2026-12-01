@@ -96,8 +96,9 @@ if [ ! -f "$SEED" ]; then
   cat >"$SEED" <<'JSON'
 {
   "provider": "deepseek",
-  "model": "deepseek-v4-flash",
-  "base_url": "https://api.deepseek.com"
+  "model": "deepseek-flash",
+  "base_url": "https://api.deepseek.com/v1",
+  "api_key_env": "DEEPSEEK_API_KEY"
 }
 JSON
   chmod 600 "$SEED"
@@ -178,6 +179,10 @@ node scripts/plankton-cli-format.mjs assert --platform "$PACK_OS" --arch "$PACK_
   || { echo "[plankton-pack] ERROR: staged CLI failed format/arch validation (see above)." >&2; exit 1; }
 echo "[plankton-pack] staged CLI: $CLI_DEST (from $CLI_SRC)"
 
+# Official pinned vendor releases join the SAME extraResources directory.
+# Unsupported hosts report an explicit skip; no global package installs.
+node scripts/stage-vendor-clis.mjs "$PACK_ARCH"
+
 # The enterprise plugin payload is committed in-repo; assert it is present so a
 # packaging run cannot silently ship without it (after-pack asserts again).
 # Includes the baymax pack's ONE skill (skills/baymax/SKILL.md): the agent-facing
@@ -186,7 +191,7 @@ echo "[plankton-pack] staged CLI: $CLI_DEST (from $CLI_SRC)"
 # would ship green and only die at plugin load — enumerate it here so the pack
 # stops before that.
 PLUGIN_PAYLOAD="enterprise/plankton-enterprise"
-for required in plugin.yaml __init__.py proposals.py audit_unit.py audit_egress.py audit_wiring.py audit_transport.py dashboard/manifest.json dashboard/plugin_api.py desktop/plugin.js skills/baymax/SKILL.md; do
+for required in plugin.yaml __init__.py proposals.py audit_unit.py audit_egress.py audit_wiring.py audit_transport.py dashboard/manifest.json dashboard/plugin_api.py dashboard/enterprise_clis.py desktop/plugin.js skills/baymax/SKILL.md; do
   if [ ! -s "$PLUGIN_PAYLOAD/$required" ]; then
     echo "[plankton-pack] ERROR: enterprise plugin payload incomplete under $PLUGIN_PAYLOAD (missing/empty: $required)" >&2
     exit 1
@@ -281,4 +286,16 @@ fi
 DMG_PATH="$(ls -t "$OUTPUT_DIR"/*.dmg 2>/dev/null | head -1)"
 if [ -n "$DMG_PATH" ]; then
   echo "[plankton-pack] dmg: $(cd "$(dirname "$DMG_PATH")" && pwd)/$(basename "$DMG_PATH")"
+fi
+# The hand-off note that travels WITH the dmg (install steps, why an unsigned
+# build says "已损坏", the fix, the log command). Generated — not hand-written —
+# so the sha256/version/commit in it always describe THIS artifact.
+if [ "$PACK_KIND" = dmg ] && [ -n "$DMG_PATH" ]; then
+  if [ -n "$APP_PATH" ]; then
+    node scripts/write-handoff-readme.mjs "$DMG_PATH" --app "$APP_PATH" \
+      || echo "[plankton-pack] WARN: hand-off README not written (the dmg itself is fine)" >&2
+  else
+    node scripts/write-handoff-readme.mjs "$DMG_PATH" \
+      || echo "[plankton-pack] WARN: hand-off README not written (the dmg itself is fine)" >&2
+  fi
 fi

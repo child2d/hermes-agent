@@ -8,8 +8,8 @@
   },
   "model": {
     "provider": "deepseek",
-    "model": "deepseek-v4-flash",
-    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "base_url": "https://api.deepseek.com/v1",
     "api_key_env": "DEEPSEEK_API_KEY"
   },
   "update": {
@@ -17,5 +17,7 @@
     "feedUrl": null
   },
   "features": {},
-  "todo": []
+  "todo": [
+    "model: first-launch seed is deepseek/deepseek-flash; the build machine must ship DEEPSEEK_API_KEY (or the operator fills it in after install)"
+  ]
 }
