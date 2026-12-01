@@ -4,6 +4,7 @@ import type { CSSProperties, ReactElement, PointerEvent as ReactPointerEvent } f
 
 import { registerAutocodePage } from '@/app/autocode/register'
 import { registerBaymaxPage } from '@/app/baymax/register'
+import { registerTicketPage } from '@/app/ticket/register'
 import { SessionDraftTitle } from '@/app/chat/session-draft-title'
 import { SessionStatusDot } from '@/app/chat/session-status-dot'
 import { WorkspaceListPane } from '@/app/chat/sidebar/list-panes'
@@ -203,6 +204,7 @@ const workspaceTabDrag = (event: ReactPointerEvent<HTMLElement>, onTap: () => vo
 // the enterprise plugin's read-only pack port, so this page adds no backend.
 registerBaymaxPage()
 registerAutocodePage()
+registerTicketPage()
 
 registry.registerMany([
   {
